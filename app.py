@@ -72,6 +72,7 @@ def init_db():
                 supplier_url TEXT,
                 active INTEGER NOT NULL DEFAULT 1,
                 archived INTEGER NOT NULL DEFAULT 0,
+                vault_locked INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -90,6 +91,7 @@ def init_db():
                 invoice_link TEXT DEFAULT '',
                 supplier_order_ref TEXT DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'INVOICE_PENDING',
+                vault_locked INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -101,11 +103,18 @@ def init_db():
                 order_id INTEGER NOT NULL,
                 product_id INTEGER NOT NULL,
                 qty INTEGER NOT NULL,
-                FOREIGN KEY(order_id) REFERENCES orders(id),
+                FOREIGN KEY(order_id) REFERENCES orders(id) ON DELETE RESTRICT,
                 FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
             )
             """
         )
+        # Safe column migration if upgrading an existing store.db
+        p_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)").fetchall()}
+        if "vault_locked" not in p_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN vault_locked INTEGER NOT NULL DEFAULT 1")
+        o_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if "vault_locked" not in o_cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN vault_locked INTEGER NOT NULL DEFAULT 1")
 
 
 init_db()
@@ -211,6 +220,7 @@ BASE_HTML = """
   .badge-ribbon { position: absolute; top: 0; left: 0; background: #232f3e; color: #fff; font-size: 11px; font-weight: 700; padding: 4px 10px; border-bottom-right-radius: 6px; }
   .badge-ribbon span { color: var(--accent); }
   .batch-pill { display: inline-block; background: #eef4f8; color: #1b365d; border: 1px solid #c6d6e5; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 3px; margin-bottom: 6px; }
+  .vault-pill { display: inline-block; background: #131921; color: #febd69; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 3px; }
   .img-box { width: 100%; height: 190px; background: #f7f8f8; display: flex; align-items: center; justify-content: center; margin-bottom: 10px; border-radius: 2px; overflow: hidden; }
   .img-box img { max-width: 100%; max-height: 100%; object-fit: contain; }
   .cat-tag { font-size: 11px; color: var(--text-muted); text-transform: uppercase; }
@@ -273,7 +283,7 @@ BASE_HTML = """
 {% if show_hero %}
 <section class="hero"><div class="hero-inner">
   <h1>Field-Tested Severe Weather &amp; Storm Chasing Equipment</h1>
-  <p>Permanent catalog listings, vehicle fitment filters, and manual invoice dispatch.</p>
+  <p>Vault-locked products &amp; customer orders, vehicle fitment filters, and manual invoice dispatch.</p>
 </div></section>
 {% endif %}
 <main class="container">
@@ -533,8 +543,8 @@ def checkout_invoice():
 
         cur = conn.execute(
             """
-            INSERT INTO orders (items_summary, total_cents, cost_cents, customer_name, customer_email, shipping_address, buyer_notes, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'INVOICE_PENDING')
+            INSERT INTO orders (items_summary, total_cents, cost_cents, customer_name, customer_email, shipping_address, buyer_notes, status, vault_locked)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'INVOICE_PENDING', 1)
             """,
             (
                 "\n".join(lines),
@@ -554,7 +564,7 @@ def checkout_invoice():
             )
 
     session["cart"] = {}
-    flash(f"Invoice request #{order_id} submitted! Use Track Order with #{order_id} and your email to check status.")
+    flash(f"Invoice request #{order_id} submitted and vault-locked! Use Track Order with #{order_id} and your email.")
     return redirect(url_for("index"))
 
 
@@ -648,12 +658,12 @@ def admin():
                     img_name = fname
             conn.execute(
                 """
-                INSERT INTO products (name, category, fitment, batch_tag, badge, price_cents, supplier_cost_cents, description, image_name, supplier_name, supplier_url, active, archived)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
+                INSERT INTO products (name, category, fitment, batch_tag, badge, price_cents, supplier_cost_cents, description, image_name, supplier_name, supplier_url, active, archived, vault_locked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1)
                 """,
                 (name, category, fitment, batch_tag, badge, price_cents, cost_cents, desc, img_name, sup_name, sup_url),
             )
-            flash("Product published. It will never auto-delete.")
+            flash("Product published and vault-locked.")
             return redirect(url_for("admin"))
 
         orders = conn.execute("SELECT * FROM orders ORDER BY id DESC").fetchall()
@@ -669,10 +679,11 @@ def admin():
         margin_pct = (profit_cents / o["total_cents"] * 100) if o["total_cents"] else 0.0
         email_draft, sms_draft, dm_draft = build_invoice_templates(o)
         notes = f"<br><small>Notes: {o['buyer_notes']}</small>" if o["buyer_notes"] else ""
+        lock_badge = '<span class="vault-pill">VAULT LOCKED</span>' if o["vault_locked"] else '<span class="batch-pill">UNLOCKED</span>'
         order_rows.append(
             f"""
             <tr>
-              <td><strong>#{o['id']}</strong><br><small>{o['created_at']}</small></td>
+              <td><strong>#{o['id']}</strong><br><small>{o['created_at']}</small><br>{lock_badge}</td>
               <td style="white-space:pre-line">{o['items_summary']}<br><strong>Total: ${o['total_cents']/100:.2f}</strong><br><small>Cost: ${o['cost_cents']/100:.2f} · Est. Profit: ${profit_cents/100:.2f} ({margin_pct:.1f}%)</small></td>
               <td><strong>{o['customer_name']}</strong><br>{o['customer_email']}<br><small>{o['shipping_address']}</small>{notes}</td>
               <td>
@@ -681,6 +692,9 @@ def admin():
                   <input type="text" name="supplier_order_ref" value="{o['supplier_order_ref'] or ''}" class="field" placeholder="3rd-party order #">
                   <select name="status" class="field">{opts}</select>
                   <button type="submit" class="btn-dark">Save Invoice &amp; Status</button>
+                </form>
+                <form method="post" action="/admin/order/{o['id']}/lock" style="margin-top:6px">
+                  <button type="submit" class="btn-copy">{'Unlock Order Lock' if o['vault_locked'] else 'Lock Order Forever'}</button>
                 </form>
                 <div class="tpl-box">
                   <div class="tpl-head"><span>Email Draft</span><button type="button" class="btn-copy" onclick="copyDraft('email-{o['id']}',this)">Copy</button></div>
@@ -700,16 +714,18 @@ def admin():
         sup = f'<a href="{p["supplier_url"]}" target="_blank">{p["supplier_name"] or "Supplier Link"}</a>' if p["supplier_url"] else "-"
         state = "Archived" if p["archived"] else ("Live" if p["active"] else "Hidden")
         margin = ((p["price_cents"] - p["supplier_cost_cents"]) / p["price_cents"] * 100) if p["price_cents"] else 0.0
+        lock_badge = '<span class="vault-pill">VAULT LOCKED</span>' if p["vault_locked"] else '<span class="batch-pill">UNLOCKED</span>'
         prod_rows.append(
             f"""
             <tr>
-              <td>{p['name']} <small>({p['category']} · {p['fitment']} · {state})</small></td>
+              <td>{p['name']} <small>({p['category']} · {p['fitment']} · {state})</small><br>{lock_badge}</td>
               <td>${p['price_cents']/100:.2f}<br><small>Cost: ${p['supplier_cost_cents']/100:.2f} ({margin:.1f}%)</small></td>
               <td>{sup}</td>
               <td>
                 <div class="actions-row">
                   <form method="post" action="/admin/product/{p['id']}/toggle"><button type="submit" class="btn-dark">{'Hide' if p['active'] else 'Show'}</button></form>
                   <form method="post" action="/admin/product/{p['id']}/archive"><button type="submit" class="btn-dark">{'Unarchive' if p['archived'] else 'Archive'}</button></form>
+                  <form method="post" action="/admin/product/{p['id']}/lock"><button type="submit" class="btn-copy">{'Unlock Delete' if p['vault_locked'] else 'Lock Forever'}</button></form>
                   <form method="post" action="/admin/product/{p['id']}/delete" onsubmit="return confirm('Permanently delete this product?');"><button type="submit" class="btn-danger">Delete Permanently</button></form>
                 </div>
               </td>
@@ -722,7 +738,7 @@ def admin():
     body = f"""
     <div class="box">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-        <h2 style="margin:0">Seller Central · Add Storm Chasing Product</h2>
+        <h2 style="margin:0">Seller Central · Add Storm Chasing Product (Vault-Locked)</h2>
         <a href="/admin/orders.csv" class="btn-dark" style="color:#fff">Export Orders CSV</a>
       </div>
       <form method="post" enctype="multipart/form-data" style="margin-top:12px">
@@ -743,14 +759,14 @@ def admin():
       </form>
     </div>
     <div class="box">
-      <h2 style="margin-top:0">Manual Invoice Queue</h2>
+      <h2 style="margin-top:0">Manual Invoice Queue (Orders Never Delete Automatically)</h2>
       <table>
         <thead><tr><th>Order</th><th>Items, Cost &amp; Profit</th><th>Customer &amp; Address</th><th>Invoice, Templates &amp; Fulfillment</th></tr></thead>
         <tbody>{"".join(order_rows) or "<tr><td colspan='4'>No invoice requests yet.</td></tr>"}</tbody>
       </table>
     </div>
     <div class="box">
-      <h2 style="margin-top:0">Catalog Inventory (Never Auto-Deleted)</h2>
+      <h2 style="margin-top:0">Catalog Inventory (Vault-Locked by Default)</h2>
       <table>
         <thead><tr><th>Product</th><th>Price &amp; Margin</th><th>Supplier</th><th>Manual Controls</th></tr></thead>
         <tbody>{"".join(prod_rows) or "<tr><td colspan='4'>No products yet.</td></tr>"}</tbody>
@@ -768,14 +784,14 @@ def export_orders_csv():
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
-        "id", "created_at", "status", "total_usd", "cost_usd", "est_profit_usd",
+        "id", "created_at", "status", "vault_locked", "total_usd", "cost_usd", "est_profit_usd",
         "customer_name", "customer_email", "shipping_address", "buyer_notes",
         "invoice_link", "supplier_order_ref", "items_summary",
     ])
     for r in rows:
         profit = (r["total_cents"] - r["cost_cents"]) / 100
         writer.writerow([
-            r["id"], r["created_at"], r["status"],
+            r["id"], r["created_at"], r["status"], r["vault_locked"],
             f"{r['total_cents']/100:.2f}", f"{r['cost_cents']/100:.2f}", f"{profit:.2f}",
             r["customer_name"], r["customer_email"], r["shipping_address"],
             r["buyer_notes"], r["invoice_link"], r["supplier_order_ref"], r["items_summary"],
@@ -804,6 +820,15 @@ def update_order(oid):
     return redirect(url_for("admin"))
 
 
+@app.route("/admin/order/<int:oid>/lock", methods=["POST"])
+@admin_required
+def toggle_order_lock(oid):
+    with db() as conn:
+        conn.execute("UPDATE orders SET vault_locked = 1 - vault_locked WHERE id=?", (oid,))
+    flash(f"Order #{oid} vault lock updated.")
+    return redirect(url_for("admin"))
+
+
 @app.route("/admin/product/<int:pid>/toggle", methods=["POST"])
 @admin_required
 def toggle_product(pid):
@@ -822,10 +847,26 @@ def archive_product(pid):
     return redirect(url_for("admin"))
 
 
+@app.route("/admin/product/<int:pid>/lock", methods=["POST"])
+@admin_required
+def toggle_product_lock(pid):
+    with db() as conn:
+        conn.execute("UPDATE products SET vault_locked = 1 - vault_locked WHERE id=?", (pid,))
+    flash("Product vault lock updated.")
+    return redirect(url_for("admin"))
+
+
 @app.route("/admin/product/<int:pid>/delete", methods=["POST"])
 @admin_required
 def delete_product(pid):
     with db() as conn:
+        p = conn.execute("SELECT vault_locked FROM products WHERE id=?", (pid,)).fetchone()
+        if not p:
+            flash("Product not found.")
+            return redirect(url_for("admin"))
+        if p["vault_locked"]:
+            flash("Product is VAULT LOCKED. Click 'Unlock Delete' first, or Archive it instead.")
+            return redirect(url_for("admin"))
         used = conn.execute("SELECT COUNT(*) FROM order_items WHERE product_id=?", (pid,)).fetchone()[0]
         if used:
             flash("Cannot permanently delete a product linked to existing orders. Archive it instead.")
