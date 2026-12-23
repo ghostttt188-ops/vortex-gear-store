@@ -4,13 +4,26 @@ import os
 import sqlite3
 import uuid
 from functools import wraps
-from flask import Flask, Response, flash, redirect, render_template_string, request, session, url_for
+from flask import (
+    Flask,
+    Response,
+    flash,
+    redirect,
+    render_template_string,
+    request,
+    send_from_directory,
+    session,
+    url_for,
+)
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-change-me")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "change-admin-pass")
-DB_PATH = os.environ.get("DB_PATH", "store.db")
-UPLOAD_DIR = os.path.join("static", "uploads")
+
+BASE_DIR = "/var/data" if os.path.isdir("/var/data") and os.access("/var/data", os.W_OK) else "."
+DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "store.db"))
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", os.path.join(BASE_DIR, "uploads"))
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 ALLOWED_EXT = {".png", ".jpg", ".jpeg", ".webp"}
@@ -54,7 +67,7 @@ def init_db():
                 price_cents INTEGER NOT NULL,
                 supplier_cost_cents INTEGER NOT NULL DEFAULT 0,
                 description TEXT NOT NULL,
-                image_path TEXT,
+                image_name TEXT,
                 supplier_name TEXT,
                 supplier_url TEXT,
                 active INTEGER NOT NULL DEFAULT 1,
@@ -297,6 +310,11 @@ def render_page(body, active_cat="All", active_fitment="All Fitments", search_q=
     )
 
 
+@app.route("/uploads/<path:filename>")
+def uploaded_file(filename):
+    return send_from_directory(UPLOAD_DIR, filename)
+
+
 @app.route("/")
 def index():
     cat = request.args.get("category", "All")
@@ -324,8 +342,8 @@ def index():
         ribbon = f'<div class="badge-ribbon">Vortex <span>{p["badge"]}</span></div>' if p["badge"] else ""
         batch_html = f'<div class="batch-pill">{p["batch_tag"]}</div>' if p["batch_tag"] else ""
         img = (
-            f'<img src="/{p["image_path"]}" alt="{p["name"]}">'
-            if p["image_path"]
+            f'<img src="{url_for("uploaded_file", filename=p["image_name"])}" alt="{p["name"]}">'
+            if p["image_name"]
             else '<span style="color:#888;font-size:12px">No Image</span>'
         )
         desc = p["description"][:110] + ("..." if len(p["description"]) > 110 else "")
@@ -377,8 +395,8 @@ def product_detail(pid):
         flash("Product not found.")
         return redirect(url_for("index"))
     img = (
-        f'<img src="/{p["image_path"]}" style="max-width:100%;max-height:360px;object-fit:contain">'
-        if p["image_path"]
+        f'<img src="{url_for("uploaded_file", filename=p["image_name"])}" style="max-width:100%;max-height:360px;object-fit:contain">'
+        if p["image_name"]
         else "No Image"
     )
     batch_html = f'<div class="batch-pill">{p["batch_tag"]}</div>' if p["batch_tag"] else ""
@@ -443,7 +461,7 @@ def cart_view():
                 qty = int(qty)
                 line = p["price_cents"] * qty
                 subtotal += line
-                img = f'<img src="/{p["image_path"]}">' if p["image_path"] else ""
+                img = f'<img src="{url_for("uploaded_file", filename=p["image_name"])}">' if p["image_name"] else ""
                 rows.append(
                     f"""
                     <div class="cart-row">{img}
@@ -620,21 +638,20 @@ def admin():
             desc = request.form["description"].strip()
             sup_name = request.form.get("supplier_name", "").strip()
             sup_url = request.form.get("supplier_url", "").strip()
-            img_path = ""
+            img_name = ""
             f = request.files.get("image")
             if f and f.filename:
                 ext = os.path.splitext(f.filename)[1].lower()
                 if ext in ALLOWED_EXT:
                     fname = f"{uuid.uuid4().hex}{ext}"
-                    dest = os.path.join(UPLOAD_DIR, fname)
-                    f.save(dest)
-                    img_path = dest.replace("\\", "/")
+                    f.save(os.path.join(UPLOAD_DIR, fname))
+                    img_name = fname
             conn.execute(
                 """
-                INSERT INTO products (name, category, fitment, batch_tag, badge, price_cents, supplier_cost_cents, description, image_path, supplier_name, supplier_url, active, archived)
+                INSERT INTO products (name, category, fitment, batch_tag, badge, price_cents, supplier_cost_cents, description, image_name, supplier_name, supplier_url, active, archived)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
                 """,
-                (name, category, fitment, batch_tag, badge, price_cents, cost_cents, desc, img_path, sup_name, sup_url),
+                (name, category, fitment, batch_tag, badge, price_cents, cost_cents, desc, img_name, sup_name, sup_url),
             )
             flash("Product published. It will never auto-delete.")
             return redirect(url_for("admin"))
@@ -816,3 +833,7 @@ def delete_product(pid):
         conn.execute("DELETE FROM products WHERE id=?", (pid,))
     flash("Product permanently deleted.")
     return redirect(url_for("admin"))
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
